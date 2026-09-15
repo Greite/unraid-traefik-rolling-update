@@ -1,0 +1,20 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install xmllint (not shipped on ubuntu-latest)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libxml2-utils
+      - name: Self-test of the pure logic
+        run: php source/traefik.rolling.update/usr/local/emhttp/plugins/traefik.rolling.update/include/rolling.php
+      - name: PHP syntax (script, include, page files)
+        run: bash scripts/test_php_syntax.sh
+      - name: Validate plg XML
+        run: xmllint --noout --noent traefik.rolling.update.plg
+      - name: Build package and verify contents
+        run: bash scripts/test_build.sh

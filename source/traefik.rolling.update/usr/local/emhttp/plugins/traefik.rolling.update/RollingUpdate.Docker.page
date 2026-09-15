@@ -1,0 +1,35 @@
+Menu="Docker"
+Cond="is_file('/var/run/dockerd.pid')"
+---
+<?
+// traefik.rolling.update: routes Update / Update All of the checked containers to scripts/rolling_update.
+// Nothing is injected when no container is checked in Settings: the native buttons are left alone.
+$rollingCts = array_values(array_filter(array_map('trim', explode(',', parse_plugin_cfg('traefik.rolling.update')['INCLUDE'] ?? ''))));
+if ($rollingCts):
+?>
+<script>
+// docker.js is loaded synchronously in the Docker page, so the globals exist by DOM ready.
+$(function(){
+  if (typeof openDocker !== 'function' || typeof updateContainer !== 'function' || typeof updateAll !== 'function') return;
+  var rolling = <?=json_encode($rollingCts)?>, nativeUpdate = window.updateContainer, nativeUpdateAll = window.updateAll;
+  window.updateContainer = function(container) {
+    if (rolling.indexOf(container) < 0) return nativeUpdate(container);   // unchecked: the native dialog and script, untouched
+    swal({
+      title:_('Are you sure?'),
+      text:_('Update container')+': '+container+'<br><small>Zero-downtime update behind Traefik</small>',
+      type:'warning', html:true, showCancelButton:true, closeOnConfirm:false,
+      confirmButtonText:_('Yes, update it!'), cancelButtonText:_('Cancel')
+    }, function(){
+      openDocker('rolling_update '+encodeURIComponent(container), _('Update container')+': '+container, '', 'loadlist');
+    });
+  };
+  window.updateAll = function() {
+    var ct = [], any = false;
+    for (var i=0, d; d=docker[i]; i++) if (d.update==1) { ct.push(encodeURIComponent(d.name)); if (rolling.indexOf(d.name) >= 0) any = true; }
+    if (!any) return nativeUpdateAll();   // nothing checked among the pending updates: native behaviour
+    $('input[type=button]').prop('disabled', true);
+    openDocker('rolling_update '+ct.join('*'), _('Updating all Containers')+' ('+ct.length+')', '', 'loadlist');   // the script updates the unchecked ones natively (one modal)
+  };
+});
+</script>
+<?endif;?>

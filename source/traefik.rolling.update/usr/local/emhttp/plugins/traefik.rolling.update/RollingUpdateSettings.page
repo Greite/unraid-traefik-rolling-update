@@ -1,0 +1,117 @@
+Menu="Utilities"
+Title="Traefik Rolling Update"
+Icon="traefik.rolling.update.png"
+---
+<?
+$cfg = parse_plugin_cfg('traefik.rolling.update');
+require_once "$docroot/plugins/dynamix.docker.manager/include/DockerClient.php";
+require_once "$docroot/plugins/traefik.rolling.update/include/rolling.php";
+$DockerClient = new DockerClient();
+$hcs = healthchecks_decode($cfg);   // raw per-container healthcheck settings, shown as entered
+$yesno = fn(string $cur) => mk_option($cur, 'yes', _('Yes')).mk_option($cur, 'no', _('No'));
+// One native section (title bar + label/field rows) per container behind Traefik. Emitted as the HTML Unraid's markdown would produce (dl/dt/dd): the page's markdown runs before this PHP.
+$sections = '';
+// no container: one section saying so. Kept on its own line: Unraid's _(...)_ translator works per line and must not see two markers around PHP code
+$dl = fn(string $label, string $field) => "<dl><dt>$label:</dt><dd>$field</dd></dl>\n";
+$empty = "<div class=\"title\"><span class=\"left\"><i class=\"fa fa-cube\"></i>Containers</span></div>\n".$dl('Containers behind Traefik', '<i>No container with Traefik labels found</i>');
+foreach ((new DockerTemplates())->getTemplates('user') as $t) {
+  $xml = @file_get_contents($t['path']);
+  $x = $xml ? @simplexml_load_string($xml) : false;
+  $n = $x ? trim((string)$x->Name) : '';
+  if ($n === '') continue;
+  $info = template_info($xml);
+  if (!traefik_managed($info['labels'])) continue;
+  $ct = $DockerClient->getContainerDetails($n);
+  if (empty($ct['Id'])) continue;   // template kept by Unraid after the container was removed: nothing to update
+  $exposed = exposed_ports($ct['Config']['ExposedPorts'] ?? []);
+  $blocked = traefik_eligible($info, $n, $exposed);
+  $name = htmlspecialchars($n, ENT_QUOTES);
+  $sections .= "<div class=\"title\"><span class=\"left\"><i class=\"fa fa-cube\"></i>$name</span><span class=\"right rhc-sum\" data-ct=\"$name\"></span></div>\n";
+  if ($blocked) {
+    $sections .= $dl('Zero-downtime update', '<span class="rhc-blocked">Not possible: '.htmlspecialchars(implode('. ', $blocked)).'</span>');
+    continue;
+  }
+  $checked = rolling_included($n, $cfg);
+  $hc = $hcs[$n] ?? [];
+  $v = fn(string $k) => htmlspecialchars(trim((string)($hc[$k] ?? '')), ENT_QUOTES);
+  $row = fn(string $label, string $k, string $ph) => $dl($label, "<input type=\"text\" data-k=\"$k\" value=\"".$v($k)."\" placeholder=\"$ph\">");
+  $port = htmlspecialchars(traefik_port($info['labels'], $n, $exposed) ?? 'auto');
+  $sections .= "<div class=\"rolling-hc\" data-ct=\"$name\" data-port=\"$port\">\n"
+    .$dl('Zero-downtime update', "<select class=\"rolling-ct\" data-ct=\"$name\">".$yesno($checked ? 'yes' : 'no').'</select>')
+    ."<div class=\"rhc-rows\"".($checked ? '' : ' style="display:none"').">\n"
+    .$row('Healthcheck path', 'path', '/health (empty = image healthcheck or automatic probe)')
+    .$dl('Scheme', "<select data-k=\"scheme\"><option>http</option><option".($v('scheme') === 'https' ? ' selected' : '').'>https</option></select>')
+    .$row('Port', 'port', $port)
+    .$row('Expected code', 'code', '2xx or 3xx')
+    .$row('Expected text', 'text', 'optional')
+    .$row('Interval (seconds)', 'interval', '5')
+    .$row('Timeout (seconds)', 'timeout', '3')
+    .$row('Retries', 'retries', '3')
+    .$row('Start period (seconds)', 'start', '5')
+    ."</div>\n</div>\n";
+}
+if ($sections === '') $sections = $empty;
+?>
+<style>
+.rhc-blocked{color:var(--alt-text-color)}
+.rhc-sum{color:var(--alt-text-color);font-weight:normal;letter-spacing:0}
+</style>
+<script>
+// Settings are posted as two hidden fields: INCLUDE (containers set to Yes) and HEALTHCHECKS (base64 JSON of the non-empty healthcheck fields per container).
+function rollingCollect() {
+  $('#INCLUDE').val($('.rolling-ct').filter(function(){return this.value === 'yes'}).map(function(){return this.dataset.ct}).get().join(','));
+  var all = {};
+  $('.rolling-hc').each(function(){
+    var hc = {};
+    $(this).find('[data-k]').each(function(){ var v = $.trim($(this).val()); if (v !== '' && !(this.dataset.k === 'scheme' && v === 'http')) hc[this.dataset.k] = v; });
+    if (Object.keys(hc).length) all[this.dataset.ct] = hc;
+  });
+  $('#HEALTHCHECKS').val(Object.keys(all).length ? btoa(unescape(encodeURIComponent(JSON.stringify(all)))) : '');
+}
+// title bar summary: what the plugin will do with this container, from the current field values
+function rollingSummary(box) {
+  var f = function(k){ return $.trim(box.find('[data-k='+k+']').val()); }, on = box.find('.rolling-ct').val() === 'yes';
+  var txt = !on ? 'native update' : f('path') === '' ? 'zero downtime, automatic probe' : 'zero downtime, GET '+f('scheme')+'://127.0.0.1:'+(f('port') || box.data('port'))+'/'+f('path').replace(/^\/+/, '')+' → '+(f('code') || '2xx/3xx');
+  $('.rhc-sum[data-ct="'+box.data('ct')+'"]').text(txt);
+}
+$(function(){
+  $('.rolling-hc').each(function(){ rollingSummary($(this)); });
+  $(document).on('change', '.rolling-ct', function(){ var box = $(this).closest('.rolling-hc'); box.find('.rhc-rows').toggle(this.value === 'yes'); rollingSummary(box); });
+  $(document).on('input change', '.rolling-hc [data-k]', function(){ rollingSummary($(this).closest('.rolling-hc')); });
+});
+</script>
+<form markdown="1" method="POST" action="/update.php" target="progressFrame" onsubmit="rollingCollect()">
+<input type="hidden" name="#file" value="traefik.rolling.update/traefik.rolling.update.cfg">
+<input type="hidden" name="INCLUDE" id="INCLUDE" value="<?=htmlspecialchars($cfg['INCLUDE'] ?? '')?>">
+<input type="hidden" name="HEALTHCHECKS" id="HEALTHCHECKS" value="<?=htmlspecialchars($cfg['HEALTHCHECKS'] ?? '')?>">
+
+<div class="title"><span class="left"><i class="fa fa-cog"></i>_(Global)_</span></div>
+
+_(Health gate timeout)_ (seconds):
+: <input type="number" name="TIMEOUT" min="5" max="3600" value="<?=htmlspecialchars($cfg['TIMEOUT'] ?? '120')?>">
+
+> Maximum time to wait for the new instance to become healthy. On timeout the new instance is removed and the old one keeps running.
+
+_(Notify on successful update)_:
+: <select name="NOTIFY"><?=$yesno($cfg['NOTIFY'] ?? 'yes')?></select>
+
+_(Notify on update with warnings)_:
+: <select name="NOTIFY_WARNING"><?=$yesno($cfg['NOTIFY_WARNING'] ?? 'yes')?></select>
+
+_(Notify on errors)_:
+: <select name="NOTIFY_ERROR"><?=$yesno($cfg['NOTIFY_ERROR'] ?? 'yes')?></select>
+
+> Warnings: a container set to zero downtime had to fall back to the native update (a prerequisite is no longer met). Errors: rollback, skipped update (image pull failed, template not found, leftover `.rollback` container), manual intervention required.
+
+<?=$sections?>
+
+> Only containers with Traefik labels are listed. **Zero-downtime update = Yes**: a new instance starts alongside the old one, Traefik switches over once it is healthy, then the old one is removed. Missing `service` / `server.port` labels and a missing healthcheck are added automatically. The application must tolerate two instances running on the same data for a few seconds. **No**, or not possible: the native Unraid update. Reload the Docker page after changing a selection.
+
+> **Healthcheck** (optional): with a *path*, the new instance is healthy only when `GET scheme://127.0.0.1:port/path` answers the expected code (default: any 2xx or 3xx, a redirect counts as up) and, if given, contains the expected text - this overrides the image's own healthcheck. Uses `curl` inside the container, or `wget` (2xx only). Port defaults to the port Traefik routes to. Timing fields apply to whichever healthcheck the plugin injects.
+
+&nbsp;
+: <span class="inline-block">
+    <input type="submit" value="_(Apply)_">
+    <input type="button" value="_(Done)_" onclick="done()">
+  </span>
+</form>

@@ -1,0 +1,52 @@
+<?xml version='1.0' standalone='yes'?>
+<!DOCTYPE PLUGIN [
+<!ENTITY name      "traefik.rolling.update">
+<!ENTITY author    "GreiteTurtle">
+<!ENTITY github    "Greite/unraid-traefik-rolling-update">
+<!ENTITY version   "2026.09.15">
+<!ENTITY md5       "7e5d3b5b974e156086e866e99f312692">
+<!ENTITY launch    "Settings/RollingUpdateSettings">
+<!ENTITY package   "&name;-&version;">
+<!ENTITY gitURL    "https://github.com/&github;/releases/download">
+<!ENTITY plugdir   "/usr/local/emhttp/plugins/&name;">
+<!ENTITY pluginURL "https://raw.githubusercontent.com/&github;/main/&name;.plg">
+]>
+<PLUGIN name="&name;" author="&author;" version="&version;" launch="&launch;" pluginURL="&pluginURL;" icon="traefik.rolling.update.png" min="7.3.0" support="https://github.com/&github;/issues">
+
+<CHANGES>
+###2026.09.15
+- Initial public release: zero-downtime updates for containers behind Traefik, driven from the Docker page's Update / Update All.
+- Settings: pick the containers (Zero-downtime update: Yes), optional HTTP healthcheck per container (scheme, port, path, expected code, expected text, interval, timeout, retries, start period).
+- Missing Traefik service/port labels and healthchecks are added automatically to the new instance; Post Arguments that name the container are applied to it; the template is never modified.
+- Rollback without downtime when the new instance never becomes healthy; unselected containers keep Unraid's native update.
+</CHANGES>
+
+<FILE Name="/boot/config/plugins/&name;/&package;.txz" Run="upgradepkg --install-new">
+<URL>&gitURL;/&version;/&package;.txz</URL>
+<MD5>&md5;</MD5>
+</FILE>
+
+<FILE Run="/bin/bash">
+<INLINE>
+mkdir -p /boot/config/plugins/&name;
+[ -f /boot/config/plugins/&name;/&name;.cfg ] || cp &plugdir;/default.cfg /boot/config/plugins/&name;/&name;.cfg
+rm -f $(ls /boot/config/plugins/&name;/&name;-*.txz 2>/dev/null | grep -v '&version;')
+echo ""
+echo "-----------------------------------------------------------"
+echo " Traefik Rolling Update installed. Version: &version;"
+echo " Update / Update All on the Docker page now use rolling updates."
+echo "-----------------------------------------------------------"
+echo ""
+</INLINE>
+</FILE>
+
+<FILE Run="/bin/bash" Method="remove">
+<INLINE>
+removepkg &name;-&version;
+rm -rf &plugdir;
+rm -rf /boot/config/plugins/&name;
+echo "&name; has been removed - the native Update button is back."
+</INLINE>
+</FILE>
+
+</PLUGIN>

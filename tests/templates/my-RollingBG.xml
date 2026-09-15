@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>RollingBG</Name>
+  <Repository>nginx:stable-alpine</Repository>
+  <Registry>https://hub.docker.com/_/nginx</Registry>
+  <Network>frontend</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support/>
+  <Project/>
+  <Overview>Throwaway container for traefik.rolling.update zero-downtime tests</Overview>
+  <Category>Tools:</Category>
+  <WebUI>https://@BGHOST@/</WebUI>
+  <TemplateURL/>
+  <Icon/>
+  <ExtraParams>@EXTRA@</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <DateInstalled>0</DateInstalled>
+  <DonateText/>
+  <DonateLink/>
+  <Requires/>
+  <!--PORT-->
+  <Config Name="traefik.enable" Target="traefik.enable" Default="true" Mode="" Description="" Type="Label" Display="always" Required="false" Mask="false">true</Config>
+  <Config Name="router rule" Target="traefik.http.routers.rollingbg.rule" Default="" Mode="" Description="" Type="Label" Display="always" Required="false" Mask="false">Host(`@BGHOST@`)</Config>
+  <Config Name="router entrypoints" Target="traefik.http.routers.rollingbg.entrypoints" Default="" Mode="" Description="" Type="Label" Display="always" Required="false" Mask="false">websecure</Config>
+  <Config Name="router tls" Target="traefik.http.routers.rollingbg.tls" Default="" Mode="" Description="" Type="Label" Display="always" Required="false" Mask="false">true</Config>
+  <Config Name="router certresolver" Target="traefik.http.routers.rollingbg.tls.certresolver" Default="" Mode="" Description="" Type="Label" Display="always" Required="false" Mask="false">cloudflare</Config>
+  <!--SERVICE-->
+</Container>

@@ -1,0 +1,455 @@
+#!/usr/bin/php -q
+<?php
+/* traefik.rolling.update - zero-downtime update of containers behind Traefik (Docker provider).
+ * Called by openDocker('rolling_update name1*name2'); output streamed to the native modal (nchan channel 'docker').
+ * Checked containers: new instance alongside the old one, Traefik switches once healthy. Unchecked: native sequence.
+ * GPL-2.0. Reuses portions of dynamix.docker.manager (Copyright Lime Technology / Bergware International). */
+
+if (($argv[1] ?? '') === '--selftest') {           // before any Unraid include: runs on any PHP
+  require __DIR__.'/../include/rolling.php';
+  exit(rolling_selftest() ? 0 : 1);
+}
+
+$docroot ??= ($_SERVER['DOCUMENT_ROOT'] ?: '/usr/local/emhttp');
+require_once "$docroot/webGui/include/Wrappers.php";
+extract(parse_plugin_cfg('dynamix', true));          // $display, $notify (Docker notification methods)
+$_SERVER['REQUEST_URI'] = '';
+$login_locale = _var($display, 'locale');
+require_once "$docroot/plugins/dynamix.docker.manager/include/DockerClient.php";
+require_once "$docroot/webGui/include/publish.php";
+require_once __DIR__.'/../include/rolling.php';
+
+$cfg = parse_plugin_cfg('traefik.rolling.update');
+$var = parse_ini_file('/var/local/emhttp/var.ini');
+$DockerClient    = new DockerClient();
+$DockerUpdate    = new DockerUpdate();
+$DockerTemplates = new DockerTemplates();
+$custom = DockerUtil::custom();                       // required by xmlToCommand
+$subnet = DockerUtil::network($custom);
+$cpus   = DockerUtil::cpus();
+
+// ---------- output to the modal (native protocol) + optional stdout ----------
+function write(...$messages) {
+  foreach ($messages as $m) {
+    publish('docker', $m, 1, false);
+    if (getenv('ROLLING_STDOUT')) echo trim(strip_tags(str_replace(["\0", '<br>'], [' ', "\n"], $m)))."\n";
+  }
+}
+function log_line(string $html): void { write("addLog\0$html"); }
+function log_info(string $txt): void  { log_line(htmlspecialchars($txt)); }
+function log_warn(string $txt): void  { $GLOBALS['warnings'][] = $txt; log_line("<span class='orange-text'><b>Warning:</b> ".htmlspecialchars($txt).'</span>'); }
+function log_err(string $txt): void   { log_line("<span class='error'><b>Error:</b> ".htmlspecialchars($txt).'</span>'); }
+
+// ---------- small Docker helpers ----------
+function dk(string $args, ?int &$rc = null): string { exec("docker $args 2>&1", $out, $rc); return trim(implode("\n", $out)); }
+function ct_exists(string $name): bool { global $DockerClient; $d = $DockerClient->getContainerDetails($name); return !empty($d['Id']); }
+function image_has_health(string $imageID): bool {
+  if ($imageID === '') return false;
+  $j = json_decode(dk("image inspect -f '{{json .Config.Healthcheck}}' ".escapeshellarg($imageID)), true);
+  return is_array($j) && !empty($j['Test']) && $j['Test'][0] !== 'NONE';
+}
+/** Container ports exposed by an image (EXPOSE), sorted: what Traefik routes to when no server.port label is set.
+ *  null = could not be determined (never assume "no port": that would silently downgrade to the native update). */
+function image_exposed_ports(string $imageID): ?array {
+  if ($imageID === '') return null;
+  $out = dk("image inspect -f '{{json .Config.ExposedPorts}}' ".escapeshellarg($imageID), $rc);
+  if ($rc !== 0) return null;
+  $j = json_decode($out, true);
+  return exposed_ports(is_array($j) ? $j : []) ?? [];
+}
+function container_logs(string $name, int $tail = 50): void {
+  $l = dk("logs --tail $tail ".escapeshellarg($name));
+  if ($l !== '') log_line("<fieldset class='docker'><legend>Last $tail log lines of ".htmlspecialchars($name)."</legend><pre style='white-space:pre-wrap'>".htmlspecialchars($l).'</pre></fieldset>');
+}
+/** Drop the per-container UI cache entry (docker.json) so getAllInfo() recomputes "updated" on the next Docker page load.
+ *  The native flow gets this for free from removeContainer(); we rename instead of removing, so do it explicitly. */
+function forget_webui_info(string $name): void {
+  global $dockerManPaths;
+  $info = DockerUtil::loadJSON($dockerManPaths["webui-info"]);
+  if (isset($info[$name])) { unset($info[$name]); DockerUtil::saveJSON($dockerManPaths["webui-info"], $info); }
+}
+
+function notify_unraid(string $importance, string $subject, string $description): void {
+  global $docroot, $var, $notify, $cfg;
+  if (!notify_wanted($importance, $cfg)) return;      // Settings: NOTIFY (normal) / NOTIFY_WARNING (warning) / NOTIFY_ERROR (alert)
+  $server = strtoupper(_var($var, 'NAME', 'tower'));
+  $prefix = ['normal'=>'Notice', 'warning'=>'Warning', 'alert'=>'Alert'][$importance] ?? 'Notice';
+  $output = _var($notify, 'docker_notify');           // same channels as the native Docker notifications
+  // no -x: a single ticket per event would swallow all subsequent notifications (the native code gets away with it because its event contains name+version)
+  exec("$docroot/webGui/scripts/notify -e ".escapeshellarg('Traefik Rolling Update').' -s '.escapeshellarg("$prefix [$server] - $subject").' -d '.escapeshellarg($description).' -i '.escapeshellarg(trim("$importance $output"))." -l '/Docker'");
+}
+
+// ---------- abort / fatal error: put the old container back into service ----------
+$inflight = null;   // $u context of the container in progress, set by update_bluegreen, removed at the point of no return
+function abort_handler(): void {
+  static $running = false;               // R13: a 2nd signal during the restore must not interrupt the 1st
+  if ($running) return;
+  $running = true;
+  global $DockerClient;
+  $u = $GLOBALS['inflight'] ?? null;
+  if ($u) {
+    unset($GLOBALS['inflight']);
+    log_err("Operation interrupted - restoring {$u['name']}");
+    // .new is only removed once the old instance is back in service: there must always be one live instance
+    if (ct_exists($u['rollback'])) rollback_bg($u, 'operation interrupted');
+    else {   // R21: no .rollback yet -> the old one is intact, but the image tag already points to the new one
+      if (!empty($u['stoppedOld']) && ct_exists($u['name'])) $DockerClient->startContainer($u['name']);
+      if (ct_exists($u['new'])) dk('rm -f '.escapeshellarg($u['new']));
+      restore_image($u['repo'], $u['oldImageID'], $u['newImageID']);
+      notify_unraid('alert', "{$u['name']}: update interrupted", 'Operation aborted; previous container kept.');
+    }
+    forget_webui_info($u['name']);
+  }
+  write('_DONE_', '');
+  exit(130);
+}
+pcntl_async_signals(true);
+foreach ([SIGTERM, SIGHUP, SIGINT] as $sig) pcntl_signal($sig, 'abort_handler');
+register_shutdown_function(function () {
+  $e = error_get_last();
+  if ($e && in_array($e['type'], [E_ERROR, E_CORE_ERROR, E_COMPILE_ERROR], true) && !empty($GLOBALS['inflight'])) abort_handler();
+});
+
+// ---------- native helpers (copy of dynamix.docker.manager/scripts/update_container) ----------
+function stopContainer_nchan($name) {
+  global $DockerClient;
+  $waitID = mt_rand();
+  write("<p class='logLine'></p>","addLog\0<fieldset class='docker'><legend>"._('Stopping container').": ".htmlspecialchars($name)."</legend><p class='logLine'></p><span id='wait-$waitID'>"._('Please wait')." </span></fieldset>","show_Wait\0$waitID");
+  $retval = $DockerClient->stopContainer($name);
+  $out = ($retval === true) ? _('Successfully stopped container').": $name" : _('Error').": ".$retval;
+  write("stop_Wait\0$waitID","addLog\0<b>".htmlspecialchars($out)."</b>");
+}
+function removeContainer_nchan($name) {
+  global $DockerClient;
+  $waitID = mt_rand();
+  write("<p class='logLine'></p>","addLog\0<fieldset class='docker'><legend>"._('Removing container').": ".htmlspecialchars($name)."</legend><p class='logLine'></p><span id='wait-$waitID'>"._('Please wait')." </span></fieldset>","show_Wait\0$waitID");
+  $retval = $DockerClient->removeContainer($name);
+  $out = ($retval === true) ? _('Successfully removed container').": $name" : _('Error').": ".$retval;
+  write("stop_Wait\0$waitID","addLog\0<b>".htmlspecialchars($out)."</b>");
+}
+function removeImage_nchan($image) {
+  global $DockerClient;
+  $waitID = mt_rand();
+  write("<p class='logLine'></p>","addLog\0<fieldset class='docker'><legend>"._('Removing orphan image').": ".htmlspecialchars($image)."</legend><p class='logLine'></p><span id='wait-$waitID'>"._('Please wait')." </span></fieldset>","show_Wait\0$waitID");
+  $retval = $DockerClient->removeImage($image);
+  $out = ($retval === true) ? _('Successfully removed orphan image').": $image" : _('Error').": ".$retval;
+  write("stop_Wait\0$waitID","addLog\0<b>".htmlspecialchars($out)."</b>");
+}
+function pullImage_nchan($name, $image) {
+  global $DockerClient, $DockerTemplates, $DockerUpdate;
+  $waitID = mt_rand();
+  if (!preg_match("/:\S+$/", $image)) $image .= ":latest";
+  write("<p class='logLine'></p>","addLog\0<fieldset class='docker'><legend>"._('Pulling image').": ".htmlspecialchars($image)."</legend><p class='logLine'></p><span id='wait-$waitID'>"._('Please wait')." </span></fieldset>","show_Wait\0$waitID");
+  $alltotals = [];
+  $laststatus = [];
+  $strError = '';
+  $DockerClient->pullImage($image, function ($line) use (&$alltotals, &$laststatus, &$waitID, &$strError, $image, $DockerClient, $DockerUpdate) {
+    $cnt = json_decode($line, true);
+    $id = $cnt['id'] ?? '';
+    $status = $cnt['status'] ?? '';
+    if (isset($cnt['error'])) $strError = $cnt['error'];
+    if ($waitID !== false) {
+      write("stop_Wait\0$waitID");
+      $waitID = false;
+    }
+    if (empty($status)) return;
+    if (!empty($id)) {
+      if (!empty($cnt['progressDetail']) && !empty($cnt['progressDetail']['total'])) {
+        $alltotals[$id] = $cnt['progressDetail']['total'];
+      }
+      if (empty($laststatus[$id])) {
+        $laststatus[$id] = '';
+      }
+      switch ($status) {
+      case 'Waiting':
+        break;
+      case 'Downloading':
+        if ($laststatus[$id] != $status) {
+          write("addToID\0$id\0".htmlspecialchars($status));
+        }
+        $total = $cnt['progressDetail']['total'];
+        $current = $cnt['progressDetail']['current'];
+        if ($total > 0) {
+          $percentage = round(($current / $total) * 100);
+          write("progress\0$id\0 ".$percentage."% "._('of')." ".$DockerClient->formatBytes($total));
+        } else {
+          $alltotals[$id] = $current;
+          write("progress\0$id\0".$DockerClient->formatBytes($current));
+        }
+        break;
+      default:
+        if ($laststatus[$id] == "Downloading") {
+          write("progress\0$id\0 100% "._('of')." ".$DockerClient->formatBytes($alltotals[$id]));
+        }
+        if ($laststatus[$id] != $status) {
+          write("addToID\0".($id=='latest'?mt_rand():$id)."\0".htmlspecialchars($status));
+        }
+        break;
+      }
+      $laststatus[$id] = $status;
+    } else {
+      if (strpos($status, 'Status: ') === 0) {
+        write("addLog\0".htmlspecialchars($status));
+      }
+      if (strpos($status, 'Digest: ') === 0) {
+        $DockerUpdate->setUpdateStatus($image, substr($status,8));
+      }
+    }
+  });
+  write("addLog\0<br><b>"._('TOTAL DATA PULLED').":</b> ".$DockerClient->formatBytes(array_sum($alltotals)));
+  if (!empty($strError)) {
+    write("addLog\0<br><span class='error'><b>"._('Error').":</b> ".htmlspecialchars($strError)."</span>");
+    return false;
+  }
+  return true;
+}
+function execCommand_nchan($command) {
+  $waitID = mt_rand();
+  [$cmd,$args] = explode(' ',$command,2);
+  write("<p class='logLine'></p>","addLog\0<fieldset class='docker'><legend>"._('Command execution')."</legend>".basename($cmd).' '.str_replace(" -","<br>&nbsp;&nbsp;-",htmlspecialchars($args))."<br><span id='wait-$waitID'>"._('Please wait')." </span><p class='logLine'></p></fieldset>","show_Wait\0$waitID");
+  $proc = popen("$command 2>&1",'r');
+  while ($out = fgets($proc)) {
+    $out = preg_replace("%[\t\n\x0B\f\r]+%", '',$out);
+    write("addLog\0".htmlspecialchars($out));
+  }
+  $retval = pclose($proc);
+  $out = $retval ? _('The command failed').'.' : _('The command finished successfully').'!';
+  write("stop_Wait\0$waitID","addLog\0<br><b>$out</b>");
+  return $retval===0;
+}
+
+// ---------- recreation ----------
+/** Mirrors the native Tailscale trick: injects ORG_ENTRYPOINT/ORG_CMD into the command. No-op if Tailscale is disabled. */
+function tailscale_wrap(array $u): string {
+  global $DockerClient;
+  $cmd = $u['cmd'];
+  if (!$u['info']['tailscale']) return $cmd;
+  exec('docker create --name '.escapeshellarg($u['name']).' '.escapeshellarg($u['repo']).' 2>/dev/null');
+  $ci  = $DockerClient->getContainerDetails($u['name']);
+  // R10: Entrypoint/Cmd come from the image -> escapeshellarg (the native code uses double quotes)
+  $ts  = isset($ci['Config']['Entrypoint']) ? '-e '.escapeshellarg('ORG_ENTRYPOINT='.implode(' ', $ci['Config']['Entrypoint'])).' ' : '';
+  $ts .= isset($ci['Config']['Cmd'])        ? '-e '.escapeshellarg('ORG_CMD='.implode(' ', $ci['Config']['Cmd'])).' ' : '';
+  $cmd = str_replace('-l net.unraid.docker.managed=dockerman', $ts.'-l net.unraid.docker.managed=dockerman', $cmd);
+  exec('docker rm '.escapeshellarg($u['name']).' 2>/dev/null');
+  return $cmd;
+}
+/** connectExtraNetworks does not exist in 7.3.2: do nothing in that case. */
+function connect_extra(string $ctname, array $u): bool {
+  if (!function_exists('connectExtraNetworks')) return true;
+  return connectExtraNetworks($ctname, getXmlVal($u['xml'], 'ExtraNetworks'), $u['info']['network']);
+}
+// ---------- health gate ----------
+/** Waits for $name to report healthy (Docker healthcheck). Returns null if OK, otherwise the failure reason. */
+function wait_healthy(string $name, int $timeout): ?string {
+  global $DockerClient;
+  $waitID = mt_rand();
+  write("<p class='logLine'></p>", "addLog\0<fieldset class='docker'><legend>Health gate: waiting for ".htmlspecialchars($name)." to become healthy (timeout {$timeout}s)</legend><p class='logLine'></p><span id='wait-$waitID'>Please wait </span></fieldset>", "show_Wait\0$waitID");
+  $start = time(); $deadline = $start + $timeout;
+  while (true) {
+    $d = $DockerClient->getContainerDetails($name);
+    $state = $d['State'] ?? [];
+    $h = $state['Health']['Status'] ?? null;
+    if (empty($state['Running'])) { $reason = 'container exited (code '.($state['ExitCode'] ?? '?').')'; break; }
+    if ($h === 'healthy') { write("stop_Wait\0$waitID"); log_line('<b>Healthy after '.(time() - $start).'s</b>'); return null; }
+    if ($h === null) { $reason = 'no healthcheck on the new container (disabled in the image or in Extra Parameters?)'; break; }
+    if ($h === 'unhealthy' || time() >= $deadline) {
+      $last = !empty($state['Health']['Log']) ? end($state['Health']['Log']) : null;   // the probe's own output says what is missing (e.g. "nc: not found")
+      $reason = ($h === 'unhealthy' ? 'healthcheck reported unhealthy' : "timeout after {$timeout}s (health: $h)").($last && trim($last['Output'] ?? '') !== '' ? ' - last probe output: '.trim($last['Output']) : '');
+      break;
+    }
+    sleep(2);
+  }
+  write("stop_Wait\0$waitID");
+  log_err("Health gate failed: $reason");
+  return $reason;
+}
+
+// ---------- rollback ----------
+/** Re-points the tag to the previous image (cannot fail), removes the new one on a best-effort basis, refreshes the badge. */
+function restore_image(string $repo, string $oldImageID, string $newImageID): void {
+  global $DockerClient, $DockerUpdate;
+  if ($oldImageID === '' || $oldImageID === $newImageID) return;
+  // R11: if the re-tag fails, absolutely do not remove the new image
+  dk('tag '.escapeshellarg($oldImageID).' '.escapeshellarg($repo), $rc);
+  if ($rc !== 0) { log_err("Could not re-tag $repo to the previous image - the new image is kept"); return; }
+  // R16: reloadUpdateStatus() reuses the cached 'local' value -> reset it from the re-tagged image
+  $DockerUpdate->setUpdateStatus($repo, $DockerUpdate->inspectLocalVersion($repo) ?? '');
+  $DockerClient->removeImage($newImageID);            // fails harmlessly if another container is using it
+  $DockerClient->flushCaches();
+  $DockerUpdate->reloadUpdateStatus($repo);           // the "update ready" badge is back: the true state
+  log_info("Image tag $repo restored to the previous image");
+}
+/** End of a successful update: removes the old container, the old image, notifies. */
+function finish_ok(array $u, string $how = 'was updated and passed its health gate', bool $notify = true): void {
+  global $DockerClient;
+  if (ct_exists($u['rollback'])) removeContainer_nchan($u['rollback']);
+  $DockerClient->flushCaches();
+  if ($u['oldImageID'] !== '' && $u['oldImageID'] !== $u['newImageID']) removeImage_nchan($u['oldImageID']);
+  // $notify = false: container not selected in Settings, the native update is its normal path - nothing to report
+  $warnings = $GLOBALS['warnings'] ?? [];
+  if ($notify && $warnings) notify_unraid('warning', "{$u['name']}: updated with warnings", "Container {$u['name']} $how. Warnings: ".implode(' | ', $warnings));
+  elseif ($notify)          notify_unraid('normal', "{$u['name']}: updated", "Container {$u['name']} $how.");
+  log_line('<b>'.htmlspecialchars($u['name']).' updated successfully</b>');
+}
+// ---------- bluegreen ----------
+/** The old one has been stopped: put it back into service, remove the new instance, restore the image. */
+function rollback_bg(array $u, string $reason): void {
+  global $DockerClient;
+  log_err("Update of {$u['name']} rolled back: $reason");
+  if (ct_exists($u['rollback'])) {
+    $out = dk('rename '.escapeshellarg($u['rollback']).' '.escapeshellarg($u['name']), $rc);
+    if ($rc !== 0) {   // R17: do not remove .new, it is the only healthy instance left
+      log_err("Could not rename {$u['rollback']} back to {$u['name']}: $out - manual intervention required ({$u['new']} is still running)");
+      notify_unraid('alert', "{$u['name']}: manual intervention required", "Rollback failed: {$u['rollback']} could not be renamed back; {$u['new']} was left running.");
+      return;
+    }
+  }
+  if (ct_exists($u['new'])) dk('rm -f '.escapeshellarg($u['new']));
+  if (ct_exists($u['name'])) {
+    $r = $DockerClient->startContainer($u['name']);
+    if ($r !== true) log_err("Could not restart the previous container: $r - manual intervention required");
+    else log_info("Previous container {$u['name']} restarted");
+  }
+  restore_image($u['repo'], $u['oldImageID'], $u['newImageID']);
+  $DockerClient->flushCaches();
+  notify_unraid('alert', "{$u['name']}: update rolled back", $reason);
+}
+/** New <name>.new instance alongside the old one; Traefik switches over once healthy; then double rename. */
+function update_bluegreen(array $u, array $opts): string {
+  global $DockerClient;
+  $GLOBALS['inflight'] = $u;
+  log_line('<b>Zero-downtime update</b> - new instance started alongside the old one, switched by Traefik once healthy');
+  if (ct_exists($u['new'])) { log_warn("Removing leftover {$u['new']}"); dk('rm -f '.escapeshellarg($u['new'])); }
+  $cmd = str_replace('/docker create ', '/docker run -d ', $u['cmd']);
+  $needle = '--name='.escapeshellarg($u['name']);
+  $pos = strpos($cmd, $needle);
+  if ($pos === false) {
+    log_err("Could not find $needle in the generated command");
+    restore_image($u['repo'], $u['oldImageID'], $u['newImageID']);
+    notify_unraid('alert', "{$u['name']}: update rolled back", 'internal error: --name not found in the generated command');
+    unset($GLOBALS['inflight']);
+    return 'rolled';
+  }
+  $inject = $opts ? ' '.implode(' ', $opts) : '';
+  if ($opts) log_info('Added to the new instance: '.implode(' ', $opts));
+  $cmd = substr_replace($cmd, '--name='.escapeshellarg($u['new']).$inject, $pos, strlen($needle));   // first occurrence only
+  $cmd = postargs_for_new($cmd, escapeshellarg($u['image']), $u['name'], $u['new']);   // e.g. `&& docker network connect mariadb <name>` in Post Arguments
+  $err = null;
+  if (!execCommand_nchan($cmd))            $err = 'docker run failed';
+  elseif (!connect_extra($u['new'], $u))   $err = 'could not connect one or more additional networks';
+  else                                     $err = wait_healthy($u['new'], max(5, (int)($GLOBALS['cfg']['TIMEOUT'] ?? 120)));
+  if ($err !== null) {                     // rollback without downtime: the old one was never stopped
+    log_err("Update of {$u['name']} rolled back: $err");
+    if (ct_exists($u['new'])) { container_logs($u['new']); dk('rm -f '.escapeshellarg($u['new'])); }
+    restore_image($u['repo'], $u['oldImageID'], $u['newImageID']);
+    $DockerClient->flushCaches();
+    notify_unraid('alert', "{$u['name']}: update rolled back", $err);
+    unset($GLOBALS['inflight']);
+    return 'rolled';
+  }
+  $GLOBALS['inflight']['stoppedOld'] = true;   // R18: flag set before the stop, an abort during the stop does restart the old one
+  stopContainer_nchan($u['name']);         // Traefik removes the old instance on the stop event
+  $out = dk('rename '.escapeshellarg($u['name']).' '.escapeshellarg($u['rollback']), $rc);
+  if ($rc !== 0) { rollback_bg($u, "rename failed: $out"); unset($GLOBALS['inflight']); return 'rolled'; }
+  $out = dk('rename '.escapeshellarg($u['new']).' '.escapeshellarg($u['name']), $rc);
+  if ($rc !== 0) { rollback_bg($u, "rename failed: $out"); unset($GLOBALS['inflight']); return 'rolled'; }
+  unset($GLOBALS['inflight']);             // point of no return: the new instance now carries the name
+  addRoute($u['name']);
+  log_info("Switched: {$u['name']} is now the new instance");
+  finish_ok($u);
+  return 'ok';
+}
+
+// ---------- native (container unchecked in Settings) ----------
+/** Same sequence as Unraid's own Update: stop -> remove -> recreate. No health gate, no rollback. */
+function update_native(array $u, string $why, bool $notify = true): string {
+  log_line('<b>Native update</b> - '.htmlspecialchars($why).' (stop, remove, recreate: no health gate, no rollback)');
+  if ($u['wasRunning']) stopContainer_nchan($u['name']);
+  if ($u['exists']) removeContainer_nchan($u['name']);
+  $cmd = tailscale_wrap($u);
+  if ($u['wasRunning']) $cmd = str_replace('/docker create ', '/docker run -d ', $cmd);
+  if (!execCommand_nchan($cmd)) {
+    log_err("Update of {$u['name']} failed: docker run failed (native mode: the previous container is already gone)");
+    notify_unraid('alert', "{$u['name']}: update failed", 'docker run failed and the previous container had already been removed (native mode, no rollback). Check the Docker page.');
+    return 'failed';
+  }
+  if (!connect_extra($u['name'], $u)) log_warn('could not connect one or more additional networks');
+  if ($u['wasRunning']) addRoute($u['name']);
+  finish_ok($u, 'was updated (native mode, no health gate)', $notify);
+  return 'ok';
+}
+
+// ---------- a single container ----------
+/** Returns 'ok' | 'rolled' | 'failed' | 'skipped'. */
+function update_one(string $name): string {
+  global $DockerClient, $DockerTemplates, $cfg;
+  $GLOBALS['warnings'] = [];
+  $tmpl = $DockerTemplates->getUserTemplate($name);
+  if (!$tmpl) {
+    log_err("Configuration not found for '$name'. Was this container created using the Docker template system?");
+    notify_unraid('alert', "$name: update skipped", "Configuration not found for '$name' - was this container created using the Docker template system?");
+    return 'skipped';
+  }
+  $xml = file_get_contents($tmpl);
+  [$cmd, $Name, $Repository] = xmlToCommand($tmpl);
+  $info = template_info($xml);
+  $u = ['name'=>$Name, 'rollback'=>"$Name.rollback", 'new'=>"$Name.new", 'repo'=>DockerUtil::ensureImageTag($Repository), 'image'=>$Repository,
+        'cmd'=>$cmd, 'xml'=>$xml, 'info'=>$info, 'exists'=>false, 'wasRunning'=>false,
+        'oldImageID'=>'', 'newImageID'=>'', 'stoppedOld'=>false];
+  log_line("<p class='logLine'></p><b>=== ".htmlspecialchars($Name).' ===</b>');
+  if (ct_exists($u['rollback'])) {
+    log_err("A container named {$u['rollback']} already exists (a previous update was interrupted). Check it, then remove or rename it manually.");
+    notify_unraid('alert', "$Name: update skipped", "A container named {$u['rollback']} already exists (a previous update was interrupted): check it, then remove or rename it manually.");
+    return 'skipped';
+  }
+  $old = $DockerClient->getContainerDetails($Name);
+  $u['exists']     = !empty($old['Id']);
+  $u['wasRunning'] = !empty($old['State']['Running']);
+  $u['oldImageID'] = $DockerClient->getImageID($Repository) ?: '';
+  if (!pullImage_nchan($Name, $Repository)) {   // nothing has been touched
+    notify_unraid('alert', "$Name: update skipped", "Image pull failed for {$u['repo']} - nothing was changed.");
+    return 'skipped';
+  }
+  $DockerClient->flushCaches();
+  $u['newImageID'] = $DockerClient->getImageID($Repository) ?: '';
+  if (!rolling_included($Name, $cfg)) {
+    $result = update_native($u, 'not selected in Settings', false);
+    forget_webui_info($u['name']);
+    return $result;
+  }
+  if (!$u['wasRunning']) {
+    $result = update_native($u, 'container is not running, nothing to overlap');
+    forget_webui_info($u['name']);
+    return $result;
+  }
+  $exposed = image_exposed_ports($u['newImageID']);   // null = unknown, stays eligible
+  // the Settings page uses the running container's ports (image EXPOSE + --expose): use the same set here
+  if ($exposed !== null && $u['exists']) {
+    $exposed = array_values(array_unique(array_merge($exposed, exposed_ports($old['Config']['ExposedPorts'] ?? []) ?? [])));
+    sort($exposed, SORT_NUMERIC);
+  }
+  $blocked = traefik_eligible($info, $Name, $exposed);
+  if ($blocked) {
+    log_warn('zero-downtime update not possible for this container, using the native update: '.implode('; ', $blocked));
+    foreach ($blocked as $b) log_line('&nbsp;&nbsp;- '.htmlspecialchars($b));
+    $result = update_native($u, 'see the reasons above');
+    forget_webui_info($u['name']);
+    return $result;
+  }
+  $hasHealth = image_has_health($u['newImageID']) || extra_has_health($info['extra']);
+  $hc = healthcheck_for($Name, $cfg);   // Settings: a configured HTTP check overrides the image's healthcheck
+  if ($hc['path'] !== '') log_info("Healthcheck from Settings: GET {$hc['scheme']}://127.0.0.1:".($hc['port'] ?: 'auto').$hc['path'].' expecting '.($hc['code'] ?: '2xx/3xx').($hc['text'] !== '' ? " and text '{$hc['text']}'" : ''));
+  $result = update_bluegreen($u, traefik_inject($info['labels'], $Name, $exposed ?? [], $hasHealth, $hc));
+  forget_webui_info($u['name']);   // we rename instead of removing: let the Docker tab recompute its badge
+  return $result;
+}
+
+// ---------- main loop ----------
+write("<style>.logLine{font-family:bitstream!important;font-size:1.2rem!important;margin:0;padding:0}fieldset.docker{border:solid thin;margin-top:8px}legend{font-size:1.1rem!important;font-weight:bold}</style><p class='logLine'></p>");
+$summary = ['ok'=>[], 'rolled'=>[], 'failed'=>[], 'skipped'=>[]];
+foreach (array_filter(explode('*', rawurldecode($argv[1] ?? ''))) as $name) {
+  $summary[update_one($name)][] = $name;
+}
+log_line('<br><b>Summary:</b> '.count($summary['ok']).' updated, '.count($summary['rolled']).' rolled back, '.count($summary['failed']).' failed, '.count($summary['skipped']).' skipped');
+write('_DONE_', '');
+exit(count($summary['rolled']) + count($summary['failed']) ? 1 : 0);
